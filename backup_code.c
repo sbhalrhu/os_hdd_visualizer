@@ -1,269 +1,240 @@
-/* File storage optimizer: a 96-block, four-platter disk simulator. */
-#include <ctype.h>
-#include <errno.h>
-#include <stdio.h>
-#include <stdlib.h>
+
+#include "filestorageoptimizer.h"
 #include <string.h>
+#include <stdint.h>
 
-#define PLATTERS 4
-#define COLUMNS 24
-#define BLOCKS (PLATTERS * COLUMNS)
-#define BLOCK_SIZE 256
-#define MAX_FILES 8
-#define MAX_DATA_BLOCKS 94
-#define NAME_OFFSET 96
-#define NAME_CAPACITY (BLOCK_SIZE - NAME_OFFSET)
 
-/* Superblock: byte 0 is 1; byte 1 + n is the allocation state of block n.
- * Inode: byte 0 is the file ID; byte 1 is the number of data blocks;
- * bytes 2..95 contain their block numbers; bytes 96..255 hold the name. */
-typedef struct {
-    unsigned char disk[BLOCKS][BLOCK_SIZE];
-    int inodes[MAX_FILES]; /* inode block for IDs 2..9, or -1 */
-} FileSystem;
 
-static void initialize(FileSystem *fs)
-{
-    int i;
-    memset(fs, 0, sizeof(*fs));
-    fs->disk[0][0] = 1;
-    fs->disk[0][1] = 1;
-    for (i = 0; i < MAX_FILES; ++i) fs->inodes[i] = -1;
-}
 
-static int find_file(const FileSystem *fs, const char *name)
-{
-    int i;
-    for (i = 0; i < MAX_FILES; ++i)
-        if (fs->inodes[i] >= 0 &&
-            strcmp((const char *)&fs->disk[fs->inodes[i]][NAME_OFFSET], name) == 0)
-            return i;
-    return -1;
-}
 
-static int free_count(const FileSystem *fs)
-{
-    int i, count = 0;
-    for (i = 1; i < BLOCKS; ++i) count += fs->disk[0][1 + i] == 0;
-    return count;
-}
+static unsigned char hdd[BLOCKCOUNT][BLOCKSIZE];
+static unsigned char* filenum_to_filename[MAXFILES];
+/*BLOCK STRUCTURES:
+ *
+ * INODE BLOCK:
+ *  B0: File number (FILE1 -> FILE8)
+ *  B1-96: indices of data blocks for FILEx
+ *  B97-255: name of file.
+ * 
+ * Superblock:
+ *  B0: SUPERBLOCK (for superblock)
+ *  B1-96: Free blocks
+ *      Each byte is reserved for one block indexed 0-95 (total 96).
+ *      The byte value being >0 indicates it is free.
+ *      The byte value being <=0 indicates it is NOT free.
+ *  B97-104: inode block indices
+ *      Each byte holds the index to an inode block.
+ *      The byte within the superblock is found by adding an offset SBOFFSET to FILEx.
+ *      If not populated (byte == 0), the inode does not exist.
+ *          Therefore, the file corresponding to FILEx does not exist.
+ *              Therefore, the number corresponding to FILEx can be assigned to a new file.
+ *  B105-255: 0
+ * 
+ */
 
-static int column_free(const FileSystem *fs, int column)
-{
-    int p, count = 0;
-    for (p = 0; p < PLATTERS; ++p) {
-        int block = p * COLUMNS + column;
-        if (!fs->disk[0][1 + block]) ++count;
+int init_superblock (void) {
+
+    /* See comments below HDD declaration for superblock structure.
+    *  Block 0 is always the superblock. 
+    *  Set everything to 0.
+    *  Superblock indicator needs to be set.
+    *  Blocks 1-95 (bytes 2-96) need to be set as free.
+    */
+    
+    unsigned char superblock[256];
+    memset(superblock, 0, sizeof(superblock));
+    superblock[0] = SUPERBLOCK;
+    for (int freeblock = 1; freeblock < 96; freeblock++) {
+        superblock[BYTEOFFSET + freeblock] = 1;
     }
-    return count;
+    //copy superblock to block 0
+    memcpy(hdd[0], superblock, sizeof(superblock));
+
+    return 0;
 }
 
-/* Prefer a column that can fit as much of a new file as possible. */
-static int starting_column(const FileSystem *fs, int count)
-{
-    int column, best = 0, best_free = -1;
-    int wanted = count < PLATTERS ? count : PLATTERS;
-    for (column = 0; column < COLUMNS; ++column) {
-        int available = column_free(fs, column);
-        if (available >= wanted) return column;
-        if (available > best_free) { best = column; best_free = available; }
+int8_t get_file_num(char* filename) {
+    uint8_t filenum = 0;
+    uint8_t first_unassigned = 0;
+    for (int i = 0; i < MAXFILES; i++)
+    {
+        if (filenum_to_filename[i] == NULL) {
+            first_unassigned = i+2;
+        }
+        else if (strcmp(filenum_to_filename[i],filename) == 0) {
+            filenum = i + 2;
+            return filenum;
+        }
+
     }
-    return best;
+    //if the file name does not have a number assigned, assign one
+    if (filenum == 0) {
+        if (first_unassigned == 0) {
+            return ERROR_HDD_FULL;
+        }
+        else {
+            filenum = first_unassigned;
+            filenum_to_filename[filenum-FILENUMOFFSET] = filename;
+        }
+    }
+    return ERROR;
+
 }
 
-/* Scan down each column, then advance through columns, wrapping if needed. */
-static int allocate_block(FileSystem *fs, int column, int id)
-{
-    int c, p;
-    for (c = 0; c < COLUMNS; ++c) {
-        int current = (column + c) % COLUMNS;
-        for (p = 0; p < PLATTERS; ++p) {
-            int block = p * COLUMNS + current;
-            if (!fs->disk[0][1 + block]) {
-                memset(fs->disk[block], 0, BLOCK_SIZE);
-                fs->disk[block][0] = (unsigned char)id;
-                fs->disk[0][1 + block] = 1;
-                return block;
+
+
+/*filenum must be from 2-9.
+ *filenum derived after checking the filenum_to_filename array.
+ *NOTE: numblocks includes inode.*/
+int create_inode(uint8_t filenum, uint8_t numblocks) {
+
+    //check if inode already exists for filenum
+    int inode_index = -1;
+    if (filenum <= 9 && filenum >= 2 && numblocks > 0 && numblocks < 96)
+    {
+        inode_index = hdd[0][SBOFFSET + filenum];
+    }
+    else {
+        return ERROR_INVALID_ARG;
+    }
+
+
+    //if no inode exists for this file, index = -1
+    if (inode_index == 0) 
+    {
+        unsigned char inode[256];
+        memset(inode, 0, sizeof(inode));
+        inode[0] = filenum;
+
+        inode_index = next_free_block();
+
+        //check that block was found successfully 
+        if (inode_index == ERROR_HDD_FULL) {
+            return ERROR_HDD_FULL;
+        }
+
+
+        hdd[inode_index][0] = filenum;  //done here to allow next_free_block to continue working.
+        use_a_block(inode_index);
+
+        int8_t dbindex = 0;
+        
+        //numblocks is max, accounts for inode as well
+        for (int datablock = 0; datablock < numblocks-1; datablock++)
+        {
+            //will force an error within next_free_block function.
+            //store datablock index in inode for all necessary datablocks
+            dbindex = next_free_block();
+            
+            //check that block was found.
+            //if allocation fails, undo changes to avoid a partial file
+            if (dbindex == ERROR_HDD_FULL) {
+
+                while (datablock > 0) {
+                    datablock--;
+                    int current_index = inode[datablock+BYTEOFFSET];
+                    inode[datablock + BYTEOFFSET] = 0;
+                    free_a_block(current_index);
+                }
+                free_a_block(inode_index);
+
+                return ERROR_HDD_FULL;
+            }
+
+            memset(hdd[dbindex], 0, sizeof(hdd[dbindex]));
+            hdd[dbindex][0] = filenum;
+            use_a_block(dbindex);
+
+            inode[datablock + BYTEOFFSET] = dbindex;
+        }
+        memcpy(hdd[inode_index], inode, sizeof(inode));
+
+        //update superblock with inode block index
+        hdd[0][filenum + SBOFFSET] = inode_index;
+
+        return inode_index;
+
+    }
+
+    else {
+        return inode_index;
+    }
+
+}
+
+int8_t next_free_block(void) {
+
+    int8_t next_free = -1;
+
+
+
+//iterate through superblock's free block list. 1 = free, 0 = occupied.
+    for (uint8_t sector = 0; sector < SECTORS*TRACKS; sector++) {
+        for (uint8_t platter = 0; platter < PLATTERS; platter++) {
+            int current_block = sector + PLATTEROFFSET*platter;
+            if (hdd[0][current_block + BYTEOFFSET] == 1) {
+                next_free = current_block;
+                return next_free;
             }
         }
     }
-    return -1;
+    
+    return ERROR_HDD_FULL;
+    
+
 }
 
-static void free_block(FileSystem *fs, int block)
-{
-    memset(fs->disk[block], 0, BLOCK_SIZE);
-    fs->disk[0][1 + block] = 0;
-}
-
-static const char *create_file(FileSystem *fs, const char *name, long count)
-{
-    int slot, inode, column, i;
-    unsigned char *metadata;
-    if (find_file(fs, name) >= 0) return "file already exists";
-    if (strlen(name) >= NAME_CAPACITY) return "filename is too long";
-    if (count < 1 || count > BLOCKS - 1) return "invalid file size";
-    for (slot = 0; slot < MAX_FILES && fs->inodes[slot] >= 0; ++slot) {}
-    if (slot == MAX_FILES) return "maximum number of files reached";
-    if (count > free_count(fs)) return "not enough free blocks";
-    column = starting_column(fs, (int)count);
-    inode = allocate_block(fs, column, slot + 2);
-    fs->inodes[slot] = inode;
-    metadata = fs->disk[inode];
-    memcpy(metadata + NAME_OFFSET, name, strlen(name) + 1);
-    for (i = 0; i < count - 1; ++i) {
-        int block = allocate_block(fs, column, slot + 2);
-        metadata[2 + i] = (unsigned char)block;
-        column = block % COLUMNS;
+int8_t free_a_block(uint8_t blocknum) {
+    if (blocknum == 0) {
+        return ERROR_FILE_SYSTEM_DELETION_ATTEMPT;
     }
-    metadata[1] = (unsigned char)(count - 1);
-    return NULL;
-}
-
-static const char *add_blocks(FileSystem *fs, const char *name, long count)
-{
-    int slot = find_file(fs, name), i, column;
-    unsigned char *inode;
-    if (slot < 0) return "file does not exist";
-    if (count < 0) return "invalid block count";
-    inode = fs->disk[fs->inodes[slot]];
-    if (count > MAX_DATA_BLOCKS - inode[1]) return "file exceeds disk capacity";
-    if (count > free_count(fs)) return "not enough free blocks";
-    column = inode[1] ? inode[1 + inode[1]] % COLUMNS : fs->inodes[slot] % COLUMNS;
-    for (i = 0; i < count; ++i) {
-        int block = allocate_block(fs, column, slot + 2);
-        inode[2 + inode[1]] = (unsigned char)block;
-        ++inode[1];
-        column = block % COLUMNS;
-    }
-    return NULL;
-}
-
-static const char *remove_blocks(FileSystem *fs, const char *name, long count)
-{
-    int slot = find_file(fs, name);
-    unsigned char *inode;
-    if (slot < 0) return "file does not exist";
-    inode = fs->disk[fs->inodes[slot]];
-    if (count < 0 || count > inode[1]) return "cannot remove more data blocks than the file contains";
-    while (count-- > 0) {
-        int index = 1 + inode[1];
-        free_block(fs, inode[index]);
-        inode[index] = 0;
-        --inode[1];
-    }
-    return NULL;
-}
-
-static const char *delete_file(FileSystem *fs, const char *name)
-{
-    int slot = find_file(fs, name), inode_block;
-    unsigned char *inode;
-    if (slot < 0) return "file does not exist";
-    inode_block = fs->inodes[slot];
-    inode = fs->disk[inode_block];
-    while (inode[1]) {
-        free_block(fs, inode[1 + inode[1]]);
-        --inode[1];
-    }
-    free_block(fs, inode_block);
-    fs->inodes[slot] = -1;
-    return NULL;
-}
-
-static int run_input(int number, int required)
-{
-    char input_name[32], output_name[32], line[1024];
-    FILE *input, *output;
-    FileSystem fs;
-    unsigned long line_number = 0;
-    int errors = 0;
-    snprintf(input_name, sizeof input_name, "input_%d.txt", number);
-    snprintf(output_name, sizeof output_name, "step_%d.bin", number);
-    input = fopen(input_name, "r");
-    if (!input) {
-        if (required || errno != ENOENT) {
-            fprintf(stderr, "%s: %s\n", input_name, strerror(errno));
-            return -1;
-        }
-        return 0;
-    }
-    initialize(&fs);
-    while (fgets(line, sizeof line, input)) {
-        char command[32], name[NAME_CAPACITY], extra[2], *p = line;
-        long count;
-        int fields;
-        const char *error = NULL;
-        ++line_number;
-        if (!strchr(line, '\n') && !feof(input)) {
-            int ch;
-            while ((ch = fgetc(input)) != '\n' && ch != EOF) {}
-            fprintf(stderr, "%s:%lu: line too long\n", input_name, line_number);
-            errors = 1;
-            continue;
-        }
-        while (isspace((unsigned char)*p)) ++p;
-        if (!*p) continue;
-        /* The fourth conversion detects extra tokens. Numeric parsing uses
-         * strtol below to reject overflow and malformed counts reliably. */
-        {
-            char value[64];
-            fields = sscanf(p, "%31s %159s %63s %1s", command, name, value, extra);
-            if (fields < 2 || fields == 4) error = "invalid command syntax";
-            else if (strcmp(command, "DELETE") == 0) {
-                if (fields != 2) error = "DELETE takes one argument";
-                else error = delete_file(&fs, name);
-            } else if (strcmp(command, "CREATE") == 0 || strcmp(command, "ADD") == 0 || strcmp(command, "REMOVE") == 0) {
-                char *end;
-                if (fields != 3) error = "command requires a block count";
-                else {
-                    errno = 0;
-                    count = strtol(value, &end, 10);
-                    if (errno || *end || end == value) error = "invalid block count";
-                    else if (strcmp(command, "CREATE") == 0) error = create_file(&fs, name, count);
-                    else if (strcmp(command, "ADD") == 0) error = add_blocks(&fs, name, count);
-                    else error = remove_blocks(&fs, name, count);
-                }
-            } else error = "unknown command";
-        }
-        if (error) {
-            fprintf(stderr, "%s:%lu: %s\n", input_name, line_number, error);
-            errors = 1;
-        }
-    }
-    if (ferror(input)) { fprintf(stderr, "%s: read error\n", input_name); errors = 1; }
-    if (fclose(input) != 0) { fprintf(stderr, "%s: close error\n", input_name); errors = 1; }
-    if (errors) return -1;
-    output = fopen(output_name, "wb");
-    if (!output) { fprintf(stderr, "%s: %s\n", output_name, strerror(errno)); return -1; }
-    if (fwrite(fs.disk, 1, sizeof fs.disk, output) != sizeof fs.disk) {
-        fprintf(stderr, "%s: write error\n", output_name);
-        fclose(output);
-        return -1;
-    }
-    if (fclose(output) != 0) { fprintf(stderr, "%s: close error\n", output_name); return -1; }
-    printf("%s -> %s\n", input_name, output_name);
+    hdd[0][blocknum + BYTEOFFSET] = 1;
+    memset(hdd[blocknum], 0, sizeof(hdd[blocknum]));
     return 1;
 }
 
-int main(int argc, char **argv)
-{
-    int i, result, found = 0, failed = 0;
-    if (argc == 2) {
-        /* Accept only the assignment's exact input filenames. */
-        if (strlen(argv[1]) != 11 || strncmp(argv[1], "input_", 6) != 0 ||
-            argv[1][6] < '0' || argv[1][6] > '9' || strcmp(argv[1] + 7, ".txt") != 0) {
-            fprintf(stderr, "Usage: %s [input_0.txt ... input_9.txt (one file)]\n", argv[0]);
-            return 1;
+int8_t use_a_block(uint8_t blocknum) {
+    hdd[0][blocknum + BYTEOFFSET] = 0;
+    return 1;
+}
+
+
+
+
+
+int8_t create_file(char *filename, uint8_t numblocks) {
+    if (strlen(filename) < NAMESIZE) {
+        int filenum = 0;
+        //assign filenum
+        for (int i = 0; i < MAXFILES; i++) {
+            //check for duplicates while storing first available filenum
+
+            if (strcmp(filename, filenum_to_filename[i]) == 0) {
+                return ERROR_FILE_ALREADY_EXISTS;
+
+                filenum_to_filename[i] = filename;
+                filenum = i + 2;
+                break;
+            }
+
         }
-        return run_input(argv[1][6] - '0', 1) < 0 ? 1 : 0;
+        if (filenum == 0) {
+            return ERROR_MAX_FILES_REACHED;
+        }
+
+        int inode_index = create_inode(filenum, numblocks);
+        memcpy(hdd[inode_index][NAMEOFFSET], filename, strlen(filename) +1);
+
+        if (inode_index < 1 || inode_index > 95) {
+            filenum_to_filename[filenum-2] = NULL;
+            return ERROR;
+        }
+
+        return filenum;
     }
-    if (argc != 1) { fprintf(stderr, "Usage: %s [input_X.txt]\n", argv[0]); return 1; }
-    for (i = 0; i < 10; ++i) {
-        result = run_input(i, 0);
-        if (result > 0) found = 1;
-        if (result < 0) failed = 1;
+
+    else {
+        return ERROR_INVALID_ARG;
     }
-    if (!found && !failed) { fprintf(stderr, "No input_0.txt through input_9.txt files found.\n"); return 1; }
-    return failed ? 1 : 0;
+
 }
