@@ -1,10 +1,10 @@
-CC = cc
-CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -O2
+CC ?= cc
+CFLAGS ?= -std=c11 -Wall -Wextra -Wpedantic -O2
 
 all: filestorageoptimizer
 
-filestorageoptimizer: disk_simulator.c
-	$(CC) $(CFLAGS) -o $@ $<
+filestorageoptimizer: filestorageoptimizer.c filestorageoptimizer.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ backup_code.c $(LDLIBS)
 
 clean:
 	rm -f filestorageoptimizer
