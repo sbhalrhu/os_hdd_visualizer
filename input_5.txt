@@ -1,0 +1,7 @@
+CREATE test.txt 4
+CREATE hello.c 3
+ADD test.txt 1
+CREATE something 5
+DELETE hello.c
+CREATE newfile.doc 50
+REMOVE test.txt 1

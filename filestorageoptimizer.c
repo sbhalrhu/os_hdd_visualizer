@@ -1,4 +1,4 @@
-#include "backup_code.h"
+#include "filestorageoptimizer.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -370,7 +370,7 @@ static int parse_block_count(const char *text, int *number) {
     return 0;
 }
 
-/*
+
 
 
 
@@ -494,7 +494,7 @@ static int process_input(int number, int required) {
         return ERROR_CLOSED_INCORRECTLY;
     }
 
-    return EXIT_SUCCESS;
+    return 1;
 }
 
 //get number associated with input to use for naming the output bin.
